@@ -2,7 +2,7 @@ package bls
 
 import (
 	"context"
-	"net/url"
+	"fmt"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
@@ -14,64 +14,68 @@ import (
 //
 //	import _ "github.com/tamnd/bls-cli/bls"
 //
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// bls:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone bls binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// The init below registers it; the host then dereferences bls:// URIs by
+// routing to the operations Register installs. The same Domain also builds
+// the standalone bls binary (see cli.NewApp), so the binary and a host share
+// one source of truth.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the bls driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the BLS driver. It carries no state; the per-run client is built
+// by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Host is the canonical BLS API host.
+const Host = "api.bls.gov"
+
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "bls",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "bls",
-			Short:  "A command line for bls.",
-			Long: `A command line for bls.
+			Short:  "A command line for the Bureau of Labor Statistics public data API.",
+			Long: `A command line for the Bureau of Labor Statistics (BLS) Public Data API.
 
-bls reads public bls data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+bls reads public BLS time series data over HTTPS, shapes it into clean records,
+and prints output that pipes into the rest of your tools. No API key required
+for the public tier.`,
+			Site: "https://www.bls.gov/developers/",
 			Repo: "https://github.com/tamnd/bls-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `bls page` and
-	// `ant get bls://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// Single series op: fetches one BLS series by ID.
+	kit.Handle(app, kit.OpMeta{
+		Name:     "series",
+		Group:    "read",
+		Single:   true,
+		Summary:  "Get data for a single BLS series",
+		URIType:  "series",
+		Resolver: true,
+		Args:     []kit.Arg{{Name: "series_id", Help: "BLS series ID (e.g. LNS14000000)"}},
+	}, getSeries)
 
-	// List op: members of a page, the home of `bls links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// bls://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// Multi series op: fetches multiple BLS series at once via POST.
+	kit.Handle(app, kit.OpMeta{
+		Name:    "multi",
+		Group:   "read",
+		List:    true,
+		Summary: "Get data for multiple BLS series at once",
+		URIType: "series",
+		Args:    []kit.Arg{{Name: "series_ids", Help: "BLS series IDs", Variadic: true}},
+	}, getMulti)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,46 +86,59 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
+type seriesIn struct {
+	SeriesID  string  `kit:"arg" help:"BLS series ID (e.g. LNS14000000)"`
+	StartYear string  `kit:"flag" help:"start year (e.g. 2022)"`
+	EndYear   string  `kit:"flag" help:"end year (e.g. 2023)"`
+	Latest    bool    `kit:"flag" help:"return only the latest data point"`
+	Limit     int     `kit:"flag,inherit" help:"max data points to return"`
+	Client    *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
+type multiIn struct {
+	SeriesIDs []string `kit:"arg,variadic" help:"BLS series IDs"`
+	StartYear string   `kit:"flag" help:"start year (e.g. 2022)"`
+	EndYear   string   `kit:"flag" help:"end year (e.g. 2023)"`
+	Limit     int      `kit:"flag,inherit" help:"max data points per series"`
+	Client    *Client  `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func getSeries(ctx context.Context, in seriesIn, emit func(*SeriesData) error) error {
+	sd, err := in.Client.Series(ctx, in.SeriesID, SeriesOptions{
+		StartYear: in.StartYear,
+		EndYear:   in.EndYear,
+		Latest:    in.Latest,
+		Limit:     in.Limit,
+	})
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
+	return emit(sd)
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func getMulti(ctx context.Context, in multiIn, emit func(*SeriesData) error) error {
+	if len(in.SeriesIDs) == 0 {
+		return errs.Usage("at least one series ID is required")
+	}
+	results, err := in.Client.MultiSeries(ctx, in.SeriesIDs, SeriesOptions{
+		StartYear: in.StartYear,
+		EndYear:   in.EndYear,
+		Limit:     in.Limit,
+	})
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, sd := range results {
+		if err := emit(sd); err != nil {
 			return err
 		}
 	}
@@ -130,44 +147,37 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 
 // --- Resolver: the URI-native string functions, pure and network-free ---
 
-// Classify turns any accepted input — a bare path or a full bls.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns a BLS series ID or URL into (type, id).
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized bls reference: %q", input)
+	input = strings.TrimSpace(input)
+	// Accept a bare series ID like LNS14000000
+	if input == "" {
+		return "", "", errs.Usage("empty BLS reference")
 	}
-	return "page", id, nil
+	// If it looks like a URL, extract the series ID from the path.
+	if strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://") {
+		// e.g. https://api.bls.gov/publicAPI/v2/timeseries/data/LNS14000000
+		parts := strings.Split(strings.TrimRight(input, "/"), "/")
+		id = parts[len(parts)-1]
+	} else {
+		id = input
+	}
+	if id == "" {
+		return "", "", errs.Usage("unrecognized BLS reference: %q", input)
+	}
+	return "series", id, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	if uriType != "series" {
 		return "", errs.Usage("bls has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	return fmt.Sprintf("https://%s/publicAPI/v2/timeseries/data/%s", Host, id), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
 func mapErr(err error) error {
 	return err
 }
